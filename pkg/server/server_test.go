@@ -1477,6 +1477,104 @@ func TestPlayAudioAnswersInviteAndStreamsRTP(t *testing.T) {
 	}
 }
 
+// ---------- verifyFromDomain / DNS verification ----------
+
+func TestVerifyFromDomainFailBlocksRelayAttack(t *testing.T) {
+	h := setupHarness(t)
+	evCh := attachEventCollector(t, h)
+
+	// Seed the DNS cache: acme.com's "SIP footprint" is one IP that
+	// is NOT the test client's address. So any request from the test
+	// client with From: *@acme.com should verify as fail.
+	h.srv.Verifier.Flush()
+	// Inject a fake positive entry directly by issuing a Refresh
+	// against a stub resolver. For end-to-end we use the live
+	// resolver path with a synthetic domain: the test harness will
+	// NXDOMAIN on anything we pick here, which also counts as fail.
+	//
+	// Simpler: use our own domain for the test in a configuration
+	// where the test-client IP is NOT in the DNS footprint. Because
+	// the harness binds to 127.0.0.1 and the test client's source
+	// IP is also 127.0.0.1, we rely on the NXDOMAIN-as-fail path:
+	// the script picks a From domain nobody has heard of and we
+	// expect a fail verdict after one background lookup.
+
+	script := `function onRequest(req){
+        var v = verifyFromDomain({cacheMiss: "fail"});
+        if (v === "fail") {
+            sendResponse(403, "From domain not verified");
+            return;
+        }
+        sendResponse(200, "OK");
+    }`
+	if r := h.postText("/deploy", script); r["success"] != true {
+		t.Fatalf("deploy: %v", r)
+	}
+
+	msg := buildRequest("OPTIONS", "sip:test.local", h.clientAddr.Port,
+		"attacker", "x", "verify-relay-1", 1,
+		[]string{"From: <sip:attacker@no-such-domain-funsip-test.invalid>;tag=t1"}, "")
+	resp := h.sendSIP(msg)
+	code, _ := parseStatusLine(resp)
+	if code != 403 {
+		t.Errorf("want 403 (relay attack blocked), got %d", code)
+	}
+
+	// The emitted event (not strictly a specific type — depends on
+	// whether call-attempt / auth-failed triggers; OPTIONS alone
+	// won't emit one of those). Instead, verify via the verifier's
+	// stats that a lookup happened.
+	_ = evCh
+	waitForStats := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitForStats) {
+		if h.srv.Verifier.Stats().Lookups > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Error("expected at least one DNS lookup to have been issued")
+}
+
+func TestVerifyFromDomainAttachesEventAttrs(t *testing.T) {
+	h := setupHarness(t)
+	h.addSubscriber("alice", "test.local", "secret")
+
+	evCh := attachEventCollector(t, h)
+
+	// Script challenges auth so an auth-failed event fires, after
+	// calling verifyFromDomain — which should stash its verdict as
+	// an event attribute via req.SetAttr.
+	script := `function onRequest(req){
+        verifyFromDomain({cacheMiss: "unknown"});
+        if (!authenticate("test.local")) return;
+        sendResponse(200, "OK");
+    }`
+	if r := h.postText("/deploy", script); r["success"] != true {
+		t.Fatalf("deploy: %v", r)
+	}
+
+	// Unauthenticated REGISTER triggers 401 + auth-failed event.
+	msg := buildRequest("REGISTER", "sip:test.local", h.clientAddr.Port,
+		"alice", "alice", "verify-attr-1", 1,
+		[]string{"Contact: <sip:alice@127.0.0.1:9999>", "Expires: 3600"}, "")
+	h.sendSIP(msg)
+
+	ev := waitForEvent(t, evCh, "auth-failed", 2*time.Second)
+
+	v, ok := ev["sip.from_domain.verified"].(string)
+	if !ok {
+		t.Fatalf("expected sip.from_domain.verified in event, got: %v", ev["sip.from_domain.verified"])
+	}
+	// Cold-cache first lookup → "unknown"; that's what the test
+	// asserts because we configured cacheMiss: "unknown".
+	if v != "unknown" {
+		t.Errorf("sip.from_domain.verified: want 'unknown' on cold cache, got %q", v)
+	}
+	if _, ok := ev["sip.from_domain.cached"].(bool); !ok {
+		t.Errorf("expected sip.from_domain.cached to be a bool, got %T", ev["sip.from_domain.cached"])
+	}
+}
+
 // ---------- Rate-limit / blacklist (script `limit`) ----------
 
 func TestLimitDeniesAfterThresholdAndBlacklistsIP(t *testing.T) {

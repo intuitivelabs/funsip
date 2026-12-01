@@ -10,6 +10,7 @@ import (
 	"github.com/intuitivelabs/funsip/pkg/auth"
 	"github.com/intuitivelabs/funsip/pkg/config"
 	"github.com/intuitivelabs/funsip/pkg/dialog"
+	"github.com/intuitivelabs/funsip/pkg/dnsverify"
 	"github.com/intuitivelabs/funsip/pkg/events"
 	"github.com/intuitivelabs/funsip/pkg/management"
 	"github.com/intuitivelabs/funsip/pkg/media"
@@ -39,6 +40,7 @@ type Server struct {
 	Dialogs   *dialog.Manager
 	Events    *events.Sink
 	Play      *play.Manager
+	Verifier  *dnsverify.Verifier
 }
 
 func New(cfg *config.Config) (*Server, error) {
@@ -86,6 +88,10 @@ func New(cfg *config.Config) (*Server, error) {
 		return nil, fmt.Errorf("load script: %w", err)
 	}
 	eng.SetDialogManager(s.Dialogs)
+
+	s.Verifier = dnsverify.New(dnsverify.DefaultConfig(), nil)
+	eng.SetVerifier(s.Verifier)
+
 	if cfg.ScriptTimeoutMs > 0 {
 		eng.SetTimeout(time.Duration(cfg.ScriptTimeoutMs) * time.Millisecond)
 	}
@@ -162,6 +168,10 @@ func New(cfg *config.Config) (*Server, error) {
 	})
 
 	s.Mgmt = management.NewAPI(s.TxLayer, s.Transport, s.Script, db, s.Metrics)
+	s.Mgmt.SetVerifierHooks(
+		func() interface{} { return s.Verifier.Stats() },
+		s.Verifier.Flush,
+	)
 
 	return s, nil
 }
@@ -202,6 +212,9 @@ func (s *Server) Stop() {
 	}
 	if s.Events != nil {
 		s.Events.Close()
+	}
+	if s.Verifier != nil {
+		s.Verifier.Stop()
 	}
 	if s.Transport != nil {
 		s.Transport.Stop()

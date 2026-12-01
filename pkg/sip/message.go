@@ -20,6 +20,27 @@ type Message struct {
 	SourceIP   string
 	SourcePort int
 	Transport  string
+
+	// attrs holds opaque per-message key/value pairs set by script
+	// primitives (e.g. verifyFromDomain) and read back by the event
+	// builders. Not serialized on the wire.
+	attrs map[string]interface{}
+}
+
+// SetAttr records a custom key/value on this message. Event
+// builders fold these into the emitted event under their exact
+// key — e.g. "sip.from_domain.verified" becomes a top-level field
+// in the outgoing JSON.
+func (m *Message) SetAttr(key string, value interface{}) {
+	if m.attrs == nil {
+		m.attrs = make(map[string]interface{})
+	}
+	m.attrs[key] = value
+}
+
+// Attrs returns the set of custom attributes. May be nil.
+func (m *Message) Attrs() map[string]interface{} {
+	return m.attrs
 }
 
 func NewRequest(method string, ruri *URI) *Message {

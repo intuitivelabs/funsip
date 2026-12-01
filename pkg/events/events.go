@@ -117,6 +117,12 @@ func FromRequest(eventType string, req *sip.Message) Event {
 		e["sip.contact"] = c
 		e["attrs.contact"] = c
 	}
+	// Fold any per-request custom attributes (set by script
+	// primitives via req.SetAttr) into the event. Keys land under
+	// their exact dotted-name — e.g. sip.from_domain.verified.
+	for k, val := range req.Attrs() {
+		e[k] = val
+	}
 	return e
 }
 

@@ -27,6 +27,18 @@ type API struct {
 	startTime time.Time
 	logBuf    *RingBuffer
 	server    *http.Server
+
+	// Optional accessors injected from server wiring. Keep the
+	// management package unaware of the concrete subpackages.
+	verifierStats func() interface{}
+	verifierFlush func()
+}
+
+// SetVerifierHooks wires accessors for the DNS-verify cache. Both
+// may be nil (verifier disabled).
+func (a *API) SetVerifierHooks(stats func() interface{}, flush func()) {
+	a.verifierStats = stats
+	a.verifierFlush = flush
 }
 
 func NewAPI(
@@ -63,6 +75,7 @@ func (a *API) Start(addr string) error {
 	mux.HandleFunc("/script", a.handleScript)
 	mux.HandleFunc("/deploy", a.handleDeploy)
 	mux.HandleFunc("/rollback", a.handleRollback)
+	mux.HandleFunc("/dnsverify/flush", a.handleDNSVerifyFlush)
 
 	a.server = &http.Server{
 		Addr:    addr,
@@ -157,7 +170,29 @@ func (a *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if a.verifierStats != nil {
+		if s := a.verifierStats(); s != nil {
+			status["dnsverify"] = s
+		}
+	}
+
 	writeJSON(w, status)
+}
+
+// handleDNSVerifyFlush empties the DNS-verify cache. Called by ops
+// after a peer rotates DNS so the stale entries don't linger until
+// their TTL would naturally expire.
+func (a *API) handleDNSVerifyFlush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.verifierFlush == nil {
+		writeJSON(w, map[string]interface{}{"success": false, "error": "verifier not configured"})
+		return
+	}
+	a.verifierFlush()
+	writeJSON(w, map[string]interface{}{"success": true})
 }
 
 func (a *API) handleMetrics(w http.ResponseWriter, r *http.Request) {

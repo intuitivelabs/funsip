@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/dop251/goja"
 	"github.com/intuitivelabs/funsip/pkg/auth"
 	"github.com/intuitivelabs/funsip/pkg/dialog"
+	"github.com/intuitivelabs/funsip/pkg/dnsverify"
 	"github.com/intuitivelabs/funsip/pkg/media"
 	"github.com/intuitivelabs/funsip/pkg/proxy"
 	"github.com/intuitivelabs/funsip/pkg/registrar"
@@ -44,9 +46,12 @@ type Engine struct {
 	db        *store.DB
 	dialogs   *dialog.Manager
 	limiter   *rateLimiter
+	verifier  *dnsverify.Verifier
 }
 
-func (e *Engine) SetDialogManager(m *dialog.Manager) { e.dialogs = m }
+func (e *Engine) SetDialogManager(m *dialog.Manager)       { e.dialogs = m }
+func (e *Engine) SetVerifier(v *dnsverify.Verifier)        { e.verifier = v }
+func (e *Engine) Verifier() *dnsverify.Verifier            { return e.verifier }
 
 // SetTimeout sets the maximum wall-clock time a single script
 // execution may run for. A non-positive value falls back to a 3 s
@@ -429,6 +434,47 @@ func (e *Engine) registerFunctions(vm *goja.Runtime, req *sip.Message) {
 		e.proxy.SendResponse(req, 403, "Forbidden")
 		vm.Interrupt(scriptHalt{reason: "limit"})
 		return goja.Undefined()
+	})
+
+	vm.Set("verifyFromDomain", func(call goja.FunctionCall) goja.Value {
+		if e.verifier == nil {
+			return vm.ToValue("unknown")
+		}
+
+		// Parse options. Currently only cacheMiss ("pass" / "fail" /
+		// "unknown") is recognized; mode/timeout are reserved for
+		// future extension and ignored for the MVP.
+		var cacheMissOverride *dnsverify.Verdict
+		if len(call.Arguments) > 0 {
+			if m, ok := call.Argument(0).Export().(map[string]interface{}); ok {
+				if s, ok := m["cacheMiss"].(string); ok {
+					v := dnsverify.ParseVerdict(s)
+					cacheMissOverride = &v
+				}
+			}
+		}
+
+		from := req.From()
+		if from == nil || from.URI == nil || from.URI.Host == "" {
+			req.SetAttr("sip.from_domain.verified", "unknown")
+			return vm.ToValue("unknown")
+		}
+		domain := from.URI.Host
+		srcIP := net.ParseIP(req.SourceIP)
+		if srcIP == nil {
+			req.SetAttr("sip.from_domain.verified", "unknown")
+			return vm.ToValue("unknown")
+		}
+
+		result := e.verifier.Check(domain, srcIP)
+		verdict := result.Verdict
+		if !result.Cached && cacheMissOverride != nil {
+			verdict = *cacheMissOverride
+		}
+
+		req.SetAttr("sip.from_domain.verified", verdict.String())
+		req.SetAttr("sip.from_domain.cached", result.Cached)
+		return vm.ToValue(verdict.String())
 	})
 
 	vm.Set("setupDialog", func(call goja.FunctionCall) goja.Value {
